@@ -140,12 +140,37 @@
             after_addresses: >-
               {{ addresses_after.stdout |
                  regex_findall('inet6? +([^ ]+)') | sort }}
+            # Assisted by goose using model GLM 5.3
+            # NetworkManager up to version 1.38 (RHEL/CentOS 7 and 8)
+            # refreshes connection.timestamp of active connections
+            # every 5 minutes; it is a runtime value, not part of the
+            # profile, so exclude it from the comparison. Upstream
+            # removed the periodic refresh in NetworkManager 1.40
+            # (commit eaba1f30a).
+            before_profile: >-
+              {{ profile_before.stdout_lines |
+                 reject('search', '^connection\.timestamp:') | list }}
+            after_profile: >-
+              {{ profile_after.stdout_lines |
+                 reject('search', '^connection\.timestamp:') | list }}
           assert:
             that:
-              - profile_before.stdout == profile_after.stdout
+              - before_profile == after_profile
               - "'192.0.2.10/24' in before_addresses"
               - "'2001:db8::10/64' in before_addresses"
               - before_addresses == after_addresses
+            fail_msg:
+              - Check mode changed the connection
+              - >-
+                Profile fields/values only in the before output:
+                {{ before_profile | difference(after_profile) |
+                   sort | join('; ') }}
+              - >-
+                Profile fields/values only in the after output:
+                {{ after_profile | difference(before_profile) |
+                   sort | join('; ') }}
+              - "Before addresses: {{ before_addresses | join(', ') }}"
+              - "After addresses: {{ after_addresses | join(', ') }}"
 
         - name: Preview the unchanged baseline connection
           check_mode: true

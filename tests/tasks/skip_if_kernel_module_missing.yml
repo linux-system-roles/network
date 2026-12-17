@@ -14,7 +14,7 @@
 - name: Set the list of missing kernel modules
   set_fact:
     __missing_kernel_modules: "{{ __kernel_module_info.results |
-      rejectattr('rc', 'eq', 0) | map(attribute='item') | list }}"
+      selectattr('rc') | map(attribute='item') | list }}"
 
 - name: Report test will be skipped because a kernel module is not available
   debug:
