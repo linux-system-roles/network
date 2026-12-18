@@ -1,6 +1,15 @@
 Changelog
 =========
 
+[1.22.1] - 2026-12-18
+--------------------
+
+### Other Changes
+
+- ci: bump github/codeql-action from 4.39.3 to 4.39.5 in the all-actions group (#946)
+- ci: install virtualenv<21.16 for the ansible-test py39 job (#947)
+- test: ignore connection.timestamp changes in check mode diff test (#948)
+
 [1.22.0] - 2026-11-23
 --------------------
 
