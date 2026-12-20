@@ -9,6 +9,12 @@
     dhcp_interface1: test1
     port2_profile: bond0.1
     dhcp_interface2: test2
+    # The regex matches the "UP" device flag in the ip command output, e.g.
+    # "22: nm-bond: <NO-CARRIER,BROADCAST,MULTICAST,MASTER,UP> mtu 1500 ..."
+    # \bUP\b matches the administratively-up flag, but not "LOWER_UP" or
+    # "NO-CARRIER"; the device may have no carrier at this point because the
+    # port profiles were removed
+    controller_admin_up_regex: "{{ controller_device }}: <[^>]*\\bUP\\b"
   tasks:
     - name: Skip if the bonding kernel module is not available
       include_tasks: tasks/skip_if_kernel_module_missing.yml
@@ -219,18 +225,117 @@
           when: network_provider == "nm"
 
         - name: Get the controller device details
-          command: ip -d a s nm-bond
+          command: ip -d a s {{ controller_device }}
           register: controller_state
           ignore_errors: true
           changed_when: false
           when: network_provider == "initscripts"
 
+        # Assisted by goose using model GLM 5.3
+        # The controller may no longer have the 192.0.2 DHCP address at this
+        # point: the port profiles were removed above, so the controller has
+        # no carrier and dhclient cannot renew the DHCP lease.  When the lease
+        # expires, dhclient drops the address from the controller device, but
+        # the controller profile is still activated.  Therefore, assert that
+        # the controller device is still administratively up instead of
+        # asserting that it still has the address.
         - name: Assert that the controller profile is activated
           assert:
             that:
-              - "'192.0.2' in controller_state.stdout"
+              - controller_state.stdout is
+                search(controller_admin_up_regex)
             msg: the controller profile "{{ controller_profile }}" is
               deactivated
+          when: network_provider == "initscripts"
+
+        - name: >-
+            Leave a stale dhclient pid file for the controller device
+          # Simulate the case where the dhclient process exited without
+          # removing its pid file, e.g. because it gave up trying to renew
+          # the expired DHCP lease after the port profiles were removed
+          # above.  initscripts' ifdown-eth exits with status 1 and no
+          # output when it kills the stale pid from the pid file, even
+          # though it successfully brings the connection down.  The role
+          # must tolerate this failure.  Write the pid of a process that
+          # does not exist into the pid file instead of signaling the
+          # dhclient process: the test must never send a signal to a pid
+          # read from the pid file, because the stale pid of the exited
+          # dhclient might already have been reused by an unrelated
+          # process.  ifdown-eth's "kill $dhcpid" of the nonexistent pid
+          # fails in the same way as with the real stale pid file.  The
+          # dhclient of the down controller device cannot renew its lease
+          # or change the addresses, so it can be left running.
+          shell:
+            cmd: |
+              set -euo pipefail
+              pidfile=/var/run/dhclient-{{ controller_device }}.pid
+              # pids are always less than 4194304, the maximum possible
+              # value of kernel.pid_max, so this pid is guaranteed not to
+              # exist
+              newpid=9999999
+              if kill -0 "$newpid" 2>/dev/null; then
+                echo "ERROR - pid $newpid unexpectedly exists"
+                exit 1
+              fi
+              echo "$newpid" > "$pidfile"
+              echo "wrote pid $newpid of a nonexistent process to $pidfile"
+            executable: /bin/bash
+          changed_when: true
+          when: network_provider == "initscripts"
+
+        - name: >-
+            Deactivate and remove the controller profile with the stale pid
+            file present
+          # force_state_change: true so that the role always attempts to
+          # bring the connection down with "ifdown", even if the connection
+          # no longer seems to be active because the controller device lost
+          # its address together with the expired DHCP lease
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            network_connections:
+              - name: "{{ controller_profile }}"
+                state: down
+                persistent_state: absent
+                force_state_change: true
+          when: network_provider == "initscripts"
+
+        # Assisted by goose using model GLM 5.3
+        - name: >-
+            Assert that the role tolerated the failed ifdown of the
+            controller profile
+          assert:
+            that:
+              - "'stderr' in __network_connections_result"
+              - >-
+                "call 'ifdown {{ controller_profile }}' failed with exit status"
+                in __network_connections_result.stderr
+              - >-
+                "but the connection is now down" in
+                __network_connections_result.stderr
+            msg: >-
+              the role did not tolerate the failed "ifdown" of the profile
+              "{{ controller_profile }}"
+          when: network_provider == "initscripts"
+
+        - name: Get the controller device details after the removal
+          command: ip -d a s {{ controller_device }}
+          register: controller_state
+          ignore_errors: true
+          changed_when: false
+          when: network_provider == "initscripts"
+
+        - name: Assert that the controller device is administratively down
+          assert:
+            that:
+              - controller_state.stdout is
+                not search(controller_admin_up_regex)
+            msg: the controller device "{{ controller_device }}" is still up
+          when: network_provider == "initscripts"
+
+        - name: Include the task 'assert_profile_absent.yml'
+          include_tasks: tasks/assert_profile_absent.yml
+          vars:
+            profile: "{{ controller_profile }}"
           when: network_provider == "initscripts"
 
       always:

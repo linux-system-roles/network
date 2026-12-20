@@ -760,23 +760,28 @@ class IfcfgUtil:
                     text_file.write(h)
 
     @classmethod
+    def _ifcfg_get_device(cls, name):
+        # find the interface name of the ifcfg file for connection
+        # profile "name". Do some naive parsing and check for the
+        # DEVICE setting.
+        content = cls.content_from_file(name, "ifcfg")
+        if content["ifcfg"] is not None:
+            content = cls.ifcfg_parse(content["ifcfg"])
+        else:
+            content = {}
+        return content.get("DEVICE")
+
+    @classmethod
     def connection_seems_active(cls, name, run_env):
         # we don't know whether a ifcfg file is currently active,
         # and we also don't know which.
         #
         # Do a very basic guess based on whether the interface
         # is in operstate "up".
-        #
-        # But first we need to find the interface name. Do
-        # some naive parsing and check for DEVICE setting.
-        content = cls.content_from_file(name, "ifcfg")
-        if content["ifcfg"] is not None:
-            content = cls.ifcfg_parse(content["ifcfg"])
-        else:
-            content = {}
-        if "DEVICE" not in content:
+        device = cls._ifcfg_get_device(name)
+        if device is None:
             return None
-        path = "/sys/class/net/" + content["DEVICE"] + "/operstate"
+        path = "/sys/class/net/" + device + "/operstate"
         try:
             with open(path, "r") as content_file:
                 i_content = str(content_file.read())
@@ -791,7 +796,7 @@ class IfcfgUtil:
             # controller device stays active in such a situation.
             try:
                 _unused_, out, _ignored_ = run_env.run_command(
-                    ["ip", "address", "show", content["DEVICE"]],
+                    ["ip", "address", "show", device],
                     "utf-8",
                 )
             except Exception:
@@ -805,6 +810,32 @@ class IfcfgUtil:
                 return False
 
         return True
+
+    @classmethod
+    def connection_is_admin_down(cls, name):
+        # Assisted by goose using model GLM 5.3
+        # Whether the device of the ifcfg file for connection profile
+        # "name" is administratively down.  "connection_seems_active()"
+        # cannot distinguish a device that is administratively up but
+        # has no carrier and no addresses (e.g. a bond controller whose
+        # port profiles were all brought down) from a device that was
+        # actually brought down, but the IFF_UP flag in
+        # /sys/class/net/<device>/flags does.  Return None if the device
+        # or its flags cannot be determined.
+        device = cls._ifcfg_get_device(name)
+        if device is None:
+            return None
+        path = "/sys/class/net/" + device + "/flags"
+        try:
+            with open(path, "r") as content_file:
+                i_content = str(content_file.read())
+        except Exception:
+            return None
+        try:
+            # IFF_UP is 0x1
+            return (int(i_content.strip(), 16) & 1) != 1
+        except ValueError:
+            return None
 
 
 ###############################################################################
@@ -2468,12 +2499,18 @@ class Cmd(object):
 
 def version_to_tuple(version):
     """
-    Translates the dot-separated version string to a tuple
+    Translates the dot-separated version string to a tuple.  A
+    non-numeric suffix of the version string, for example "-dev" in
+    "1.36.2-dev", is stripped.
 
     :param version: The dot-separated version string
     :return: the version tuple
     """
-    version_list = version.split(".")
+    # Assisted by goose using model GLM 5.3
+    # libnm reports the version of development builds with a "-dev"
+    # suffix, for example "1.36.2-dev"; strip everything from the first
+    # "-" on so that int() only sees the numeric components
+    version_list = version.split("-")[0].split(".")
     version_tuple = tuple(map(int, version_list))
     return version_tuple
 
@@ -3092,7 +3129,7 @@ class Cmd_initscripts(Cmd):
 
             self.log_info(
                 idx,
-                "up connection %s (%s)"
+                "down connection %s (%s)"
                 % (name, "active" if is_active is not False else "force-state-change"),
             )
             cmd = "ifdown"
@@ -3105,6 +3142,37 @@ class Cmd_initscripts(Cmd):
                 "call '%s %s': rc=%d, out='%s', err='%s'" % (cmd, name, rc, out, err),
             )
             if rc != 0:
+                # Assisted by goose using model GLM 5.3
+                if not do_up:
+                    # ifdown can exit with a non-zero status even though it
+                    # successfully brought the connection down.  For example,
+                    # initscripts' ifdown-eth does
+                    #     kill $dhcpid >/dev/null 2>&1; retcode=$?
+                    # and returns retcode as its exit status: when the dhclient
+                    # pid file is stale (the dhclient process exited without
+                    # removing its pid file, e.g. after it gave up trying to
+                    # renew its expired DHCP lease because the interface had
+                    # no carrier), the kill fails and ifdown-eth exits with
+                    # status 1 and no output - even though it already flushed
+                    # the addresses and set the interface down.  Verify the
+                    # end state and only report an error if the connection is
+                    # not down.  Note that the connection merely seeming to
+                    # be inactive is not enough: a device without carrier and
+                    # addresses also looks inactive while it is still
+                    # administratively up, and ifdown could have failed
+                    # before it brought the device down.  Only tolerate the
+                    # failure if the device is also verified to be
+                    # administratively down.
+                    if (
+                        IfcfgUtil.connection_seems_active(name, self.run_env) is False
+                        and IfcfgUtil.connection_is_admin_down(name) is True
+                    ):
+                        self.log_warn(
+                            idx,
+                            "call '%s %s' failed with exit status %d, but the "
+                            "connection is now down" % (cmd, name, rc),
+                        )
+                        return
                 self.log_error(
                     idx, "call '%s %s' failed with exit status %d" % (cmd, name, rc)
                 )
