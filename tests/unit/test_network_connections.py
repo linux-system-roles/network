@@ -3,6 +3,7 @@
 
 # SPDX-License-Identifier: BSD-3-Clause
 import copy
+import errno
 import itertools
 import pprint as pprint_
 import socket
@@ -16,6 +17,11 @@ except ImportError:  # py2
     import mock
     from mock import MagicMock
 
+if sys.version_info[0] >= 3:
+    import builtins
+else:
+    import __builtin__ as builtins  # pylint: disable=import-error
+
 sys.modules["ansible.module_utils.basic"] = mock.Mock()
 
 # pylint: disable=import-error, wrong-import-position
@@ -24,12 +30,15 @@ import network_lsr
 import network_lsr.argument_validator
 from network_connections import (
     CheckMode,
+    Cmd_initscripts,
     Cmd_nm,
     IfcfgUtil,
+    LogLevel,
     NMUtil,
     RunEnvironmentAnsible,
     SysUtil,
     Util,
+    version_to_tuple,
 )
 from network_lsr.argument_validator import ValidationError
 
@@ -5456,6 +5465,19 @@ class TestUtils(unittest.TestCase):
         mac_bytes = b"\xaa\xbb\xcc\xdd\xee\xff"
         self.assertEqual(Util.mac_ntoa(mac_bytes), "aa:bb:cc:dd:ee:ff")
 
+    # Assisted by goose using model GLM 5.3
+    def test_version_to_tuple(self):
+        for version, expected in (
+            ("1.36.2", (1, 36, 2)),
+            # libnm reports the version of development builds with a
+            # "-dev" suffix
+            ("1.36.2-dev", (1, 36, 2)),
+            ("1.53.90-dev.1", (1, 53, 90)),
+            ("1.36.2-dev.el9", (1, 36, 2)),
+            ("1.18.4-1.el9", (1, 18, 4)),
+        ):
+            self.assertEqual(version_to_tuple(version), expected)
+
     def test_convert_passwd_flags_nm(self):
         test_cases = [
             ([], 0),
@@ -6320,6 +6342,463 @@ class TestIfcfgUtilValueEscape(unittest.TestCase):
 
     def test_octal_escape_is_not_ambiguous_with_following_digit(self):
         self.assertEqual(IfcfgUtil.ValueEscape("\x01" + "1"), "$'\\0011'")
+
+
+# Assisted by goose using model GLM 5.3
+class _MockFile(object):
+    """A read-only file object served by FakeOpenFactory."""
+
+    def __init__(self, content):
+        self._content = content
+
+    def read(self):
+        return self._content
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, exc_traceback):
+        return False
+
+
+class FakeOpenFactory(object):
+    """An open() replacement which serves canned contents for paths under
+    /sys/class/net/ and /etc/sysconfig/network-scripts/ regardless of the
+    host which the unit tests run on, and delegates all other paths to the
+    real open().
+
+    "files" maps a path to the contents which successive open() calls of
+    that path return. A path mapped to a list of strings returns the list
+    entries in order for successive opens and the last entry for all
+    further opens; a path mapped to a plain string always returns that
+    string. A list entry of None means that opening the file raises
+    IOError(ENOENT), that is, the file does not exist. Paths under the two
+    directories which are not in "files" at all also raise IOError(ENOENT).
+    """
+
+    SYSFS_DIR = "/sys/class/net/"
+    IFCFG_DIR = "/etc/sysconfig/network-scripts/"
+
+    def __init__(self, files):
+        self._files = {}
+        for path, contents in files.items():
+            if isinstance(contents, (list, tuple)):
+                self._files[path] = list(contents)
+            else:
+                self._files[path] = [contents]
+        # capture the real open() before it gets patched with this factory
+        self._real_open = builtins.open
+
+    def __call__(self, *args, **kwargs):
+        path = args[0] if args else kwargs.get("file")
+        if isinstance(path, str) and (
+            path.startswith(self.SYSFS_DIR) or path.startswith(self.IFCFG_DIR)
+        ):
+            contents = self._files.get(path)
+            if contents is None:
+                raise IOError(errno.ENOENT, "No such file or directory", path)
+            if len(contents) > 1:
+                content = contents.pop(0)
+            else:
+                content = contents[0]
+            if content is None:
+                raise IOError(errno.ENOENT, "No such file or directory", path)
+            return _MockFile(content)
+        return self._real_open(*args, **kwargs)
+
+
+class RunEnvironmentInitscriptsTestDummy(object):
+    """A minimal RunEnvironment double for the initscripts provider.
+
+    It serves canned results for the commands which the initscripts
+    provider runs ("ip address show <device>" and "ifup/ifdown <name>"),
+    records all log messages, and, like the real run environment, fails
+    on LogLevel.ERROR messages.
+    """
+
+    class LogErrorError(AssertionError):
+        pass
+
+    def __init__(self, ip_address_show_results=None, ifupdown_results=None):
+        # list of (rc, stdout, stderr) tuples returned by successive
+        # "ip address show <device>" calls
+        self.ip_address_show_results = list(ip_address_show_results or [])
+        # list of (rc, stdout, stderr) tuples returned by successive
+        # "ifup/ifdown <name>" calls
+        self.ifupdown_results = list(ifupdown_results or [])
+        # (idx, severity, msg) tuples of all log messages
+        self.log_entries = []
+
+    def run_command(self, argv, encoding=None):
+        if argv[0] == "ip":
+            if not self.ip_address_show_results:
+                raise AssertionError("unexpected extra call %r" % (argv,))
+            return self.ip_address_show_results.pop(0)
+        if argv[0] in ("ifup", "ifdown"):
+            if not self.ifupdown_results:
+                raise AssertionError("unexpected extra call %r" % (argv,))
+            return self.ifupdown_results.pop(0)
+        raise AssertionError("unexpected command %r" % (argv,))
+
+    def log(self, connections, idx, severity, msg, **kwargs):
+        self.log_entries.append((idx, severity, msg))
+        if severity == LogLevel.ERROR:
+            raise RunEnvironmentInitscriptsTestDummy.LogErrorError(msg)
+
+
+class TestIfcfgUtilConnectionState(unittest.TestCase):
+    """Tests for the IfcfgUtil connection state checks."""
+
+    NAME = "bond0"
+    DEVICE = "nm-bond"
+    IFCFG_PATH = "/etc/sysconfig/network-scripts/ifcfg-bond0"
+    OPERSTATE_PATH = "/sys/class/net/nm-bond/operstate"
+    FLAGS_PATH = "/sys/class/net/nm-bond/flags"
+
+    def _ifcfg_device(self):
+        return 'DEVICE="%s"\n' % (self.DEVICE,)
+
+    def test_ifcfg_get_device(self):
+        fake_open = FakeOpenFactory({self.IFCFG_PATH: self._ifcfg_device()})
+        with mock.patch.object(builtins, "open", fake_open):
+            self.assertEqual(IfcfgUtil._ifcfg_get_device(self.NAME), self.DEVICE)
+
+    def test_ifcfg_get_device_without_device_setting(self):
+        fake_open = FakeOpenFactory({self.IFCFG_PATH: "NAME=%s\n" % (self.NAME,)})
+        with mock.patch.object(builtins, "open", fake_open):
+            self.assertIsNone(IfcfgUtil._ifcfg_get_device(self.NAME))
+
+    def test_ifcfg_get_device_without_ifcfg_file(self):
+        fake_open = FakeOpenFactory({})
+        with mock.patch.object(builtins, "open", fake_open):
+            self.assertIsNone(IfcfgUtil._ifcfg_get_device(self.NAME))
+
+    def _connection_seems_active(self, sysfs_files, run_env):
+        fake_open = FakeOpenFactory(
+            dict({self.IFCFG_PATH: self._ifcfg_device()}, **sysfs_files)
+        )
+        with mock.patch.object(builtins, "open", fake_open):
+            return IfcfgUtil.connection_seems_active(self.NAME, run_env)
+
+    def test_connection_seems_active_operstate_up(self):
+        run_env = RunEnvironmentInitscriptsTestDummy()
+        seems_active = self._connection_seems_active(
+            {self.OPERSTATE_PATH: "up\n"}, run_env
+        )
+        self.assertIs(seems_active, True)
+        self.assertEqual(run_env.ip_address_show_results, [])
+
+    def test_connection_seems_active_operstate_down_with_address(self):
+        # a device without carrier which still has its addresses (for
+        # example a bond controller whose port profiles were brought down)
+        # seems active
+        ip_out = (
+            "10: nm-bond: <NO-CARRIER,BROADCAST,MULTICAST,MASTER,UP> mtu 1500\n"
+            "    link/ether 52:54:00:12:34:56\n"
+            "    inet 192.0.2.169/24 scope global dynamic nm-bond\n"
+            "    inet6 fe80::5054:ff:fe12:3456/64 scope link\n"
+        )
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[(0, ip_out, "")]
+        )
+        seems_active = self._connection_seems_active(
+            {self.OPERSTATE_PATH: "down\n"}, run_env
+        )
+        self.assertIs(seems_active, True)
+
+    def test_connection_seems_active_operstate_down_only_link_local(self):
+        ip_out = "    inet6 fe80::5054:ff:fe12:3456/64 scope link\n"
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[(0, ip_out, "")]
+        )
+        seems_active = self._connection_seems_active(
+            {self.OPERSTATE_PATH: "down\n"}, run_env
+        )
+        self.assertIs(seems_active, False)
+
+    def test_connection_seems_active_operstate_down_no_addresses(self):
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[(0, "", "")]
+        )
+        seems_active = self._connection_seems_active(
+            {self.OPERSTATE_PATH: "down\n"}, run_env
+        )
+        self.assertIs(seems_active, False)
+
+    def test_connection_seems_active_without_device(self):
+        fake_open = FakeOpenFactory({self.IFCFG_PATH: "NAME=%s\n" % (self.NAME,)})
+        run_env = RunEnvironmentInitscriptsTestDummy()
+        with mock.patch.object(builtins, "open", fake_open):
+            seems_active = IfcfgUtil.connection_seems_active(self.NAME, run_env)
+        self.assertIsNone(seems_active)
+
+    def test_connection_seems_active_run_command_fails(self):
+        run_env = mock.Mock()
+        run_env.run_command.side_effect = Exception("command failed")
+        seems_active = self._connection_seems_active(
+            {self.OPERSTATE_PATH: "down\n"}, run_env
+        )
+        self.assertIsNone(seems_active)
+
+    def _connection_is_admin_down(self, sysfs_files):
+        fake_open = FakeOpenFactory(
+            dict({self.IFCFG_PATH: self._ifcfg_device()}, **sysfs_files)
+        )
+        with mock.patch.object(builtins, "open", fake_open):
+            return IfcfgUtil.connection_is_admin_down(self.NAME)
+
+    def test_connection_is_admin_down(self):
+        for flags_content, expected in (
+            # IFF_UP (0x1) is set, with and without other flags
+            ("0x1003\n", False),
+            ("0x1009\n", False),
+            ("1003\n", False),
+            # IFF_UP (0x1) is not set
+            ("0x1002\n", True),
+            ("0x0\n", True),
+        ):
+            self.assertIs(
+                self._connection_is_admin_down({self.FLAGS_PATH: flags_content}),
+                expected,
+            )
+
+    def test_connection_is_admin_down_without_flags_file(self):
+        self.assertIsNone(self._connection_is_admin_down({}))
+
+    def test_connection_is_admin_down_with_invalid_flags(self):
+        self.assertIsNone(
+            self._connection_is_admin_down({self.FLAGS_PATH: "not-a-number\n"})
+        )
+
+    def test_connection_is_admin_down_without_device(self):
+        fake_open = FakeOpenFactory({self.IFCFG_PATH: "NAME=%s\n" % (self.NAME,)})
+        with mock.patch.object(builtins, "open", fake_open):
+            self.assertIsNone(IfcfgUtil.connection_is_admin_down(self.NAME))
+
+
+class TestCmdInitscriptsUpdown(unittest.TestCase):
+    """Tests for the tolerance of a failed "ifdown" in the initscripts
+    provider (Cmd_initscripts._run_action_updown).
+    """
+
+    NAME = "bond0"
+    DEVICE = "nm-bond"
+    IFCFG_PATH = "/etc/sysconfig/network-scripts/ifcfg-bond0"
+    OPERSTATE_PATH = "/sys/class/net/nm-bond/operstate"
+    FLAGS_PATH = "/sys/class/net/nm-bond/flags"
+
+    # output of "ip address show" for a device without carrier which
+    # still has its addresses, for example a bond controller whose port
+    # profiles were brought down
+    IP_ADDRESS_SHOW_ACTIVE = (
+        "10: nm-bond: <NO-CARRIER,BROADCAST,MULTICAST,MASTER,UP> mtu 1500\n"
+        "    link/ether 52:54:00:12:34:56\n"
+        "    inet 192.0.2.169/24 scope global dynamic nm-bond\n"
+        "    inet6 fe80::5054:ff:fe12:3456/64 scope link\n"
+    )
+
+    def _run_action_down(self, run_env, connection_unvalidated, sysfs_files):
+        cmd = Cmd_initscripts(
+            run_env=run_env,
+            connections_unvalidated=[connection_unvalidated],
+            connection_validator=ARGS_CONNECTIONS,
+        )
+        # run_action_down() requires the REAL_RUN check mode; the private
+        # attribute is the only way to get there without running the whole
+        # cmd.run() transaction
+        cmd._check_mode = CheckMode.REAL_RUN
+        files = {self.IFCFG_PATH: 'DEVICE="%s"\n' % (self.DEVICE,)}
+        files.update(sysfs_files)
+        fake_open = FakeOpenFactory(files)
+        with mock.patch.object(builtins, "open", fake_open):
+            with mock.patch("os.path.isfile", return_value=True):
+                cmd.run_action_down(0)
+
+    def _assert_tolerated(self, run_env):
+        # the failure was tolerated with a warning ...
+        self.assertEqual(run_env.log_entries[-1][:2], (0, LogLevel.WARN))
+        self.assertIn(
+            "call 'ifdown bond0' failed with exit status 1", run_env.log_entries[-1][2]
+        )
+        self.assertIn("but the connection is now down", run_env.log_entries[-1][2])
+        # ... exactly one ifdown and the expected "ip address show" calls
+        # happened ...
+        self.assertEqual(run_env.ifupdown_results, [])
+        self.assertEqual(run_env.ip_address_show_results, [])
+        # ... and no message failed the run
+        for _idx, severity, _msg in run_env.log_entries:
+            self.assertNotEqual(severity, LogLevel.ERROR)
+
+    def _assert_not_tolerated(self, run_env, cm):
+        self.assertIn(
+            "call 'ifdown bond0' failed with exit status 1", str(cm.exception)
+        )
+        self.assertEqual(run_env.ifupdown_results, [])
+        self.assertEqual(run_env.ip_address_show_results, [])
+        for _idx, severity, msg in run_env.log_entries:
+            self.assertNotEqual(severity, LogLevel.WARN)
+            self.assertNotIn("but the connection is now down", msg)
+
+    def test_ifdown_failure_tolerated_when_connection_is_down(self):
+        # ifdown-eth can exit with status 1 even though it brought the
+        # connection down, for example when the dhclient pid file is
+        # stale.  The provider verifies the end state and only warns.
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[
+                # the controller device has no carrier but still has its
+                # addresses, so the connection seems active and ifdown is
+                # called
+                (0, self.IP_ADDRESS_SHOW_ACTIVE, ""),
+                # after ifdown, all addresses are flushed
+                (0, "", ""),
+            ],
+            ifupdown_results=[
+                # the stale dhclient pid file makes ifdown-eth exit 1
+                (1, "", ""),
+            ],
+        )
+        sysfs_files = {
+            self.OPERSTATE_PATH: "down\n",
+            # after ifdown, IFF_UP (0x1) is no longer set
+            self.FLAGS_PATH: "0x1002\n",
+        }
+        self._run_action_down(
+            run_env, {"name": self.NAME, "state": "down"}, sysfs_files
+        )
+        self._assert_tolerated(run_env)
+
+    def test_ifdown_failure_not_tolerated_when_device_is_still_admin_up(self):
+        # ifdown fails before it brings the device down: the device has no
+        # carrier and no addresses, so it merely *seems* inactive, but it
+        # is still administratively up.  The provider must fail so that
+        # the profile is retained and a retry can complete the teardown.
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[
+                (0, self.IP_ADDRESS_SHOW_ACTIVE, ""),
+                # after ifdown, all addresses are flushed
+                (0, "", ""),
+            ],
+            ifupdown_results=[(1, "", "")],
+        )
+        sysfs_files = {
+            self.OPERSTATE_PATH: "down\n",
+            # ifdown failed before it brought the device down, IFF_UP
+            # (0x1) is still set
+            self.FLAGS_PATH: "0x1003\n",
+        }
+        with self.assertRaises(RunEnvironmentInitscriptsTestDummy.LogErrorError) as cm:
+            self._run_action_down(
+                run_env, {"name": self.NAME, "state": "down"}, sysfs_files
+            )
+        self._assert_not_tolerated(run_env, cm)
+
+    def test_ifdown_failure_not_tolerated_when_connection_seems_active(self):
+        # the device is administratively down, but the connection still
+        # seems active (operstate "up"): the tolerance requires both
+        # checks to confirm that the connection is down.
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[
+                (0, self.IP_ADDRESS_SHOW_ACTIVE, ""),
+            ],
+            ifupdown_results=[(1, "", "")],
+        )
+        sysfs_files = {
+            # operstate is "up" after ifdown; "ip address show" is not
+            # called again for the end state check
+            self.OPERSTATE_PATH: ["down\n", "up\n"],
+            self.FLAGS_PATH: "0x1002\n",
+        }
+        with self.assertRaises(RunEnvironmentInitscriptsTestDummy.LogErrorError) as cm:
+            self._run_action_down(
+                run_env, {"name": self.NAME, "state": "down"}, sysfs_files
+            )
+        self._assert_not_tolerated(run_env, cm)
+
+    def test_ifdown_failure_not_tolerated_when_device_is_unknown(self):
+        # the device does not exist after ifdown: neither check can verify
+        # that the connection is down, so the provider fails.
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[
+                (0, self.IP_ADDRESS_SHOW_ACTIVE, ""),
+            ],
+            ifupdown_results=[(1, "", "")],
+        )
+        sysfs_files = {
+            # the operstate file exists before ifdown and is gone after
+            # it, for example because the device was deleted
+            self.OPERSTATE_PATH: ["down\n", None],
+            self.FLAGS_PATH: "0x1002\n",
+        }
+        with self.assertRaises(RunEnvironmentInitscriptsTestDummy.LogErrorError) as cm:
+            self._run_action_down(
+                run_env, {"name": self.NAME, "state": "down"}, sysfs_files
+            )
+        self._assert_not_tolerated(run_env, cm)
+
+    def test_ifdown_success(self):
+        # a successful ifdown neither warns nor fails
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[
+                (0, self.IP_ADDRESS_SHOW_ACTIVE, ""),
+            ],
+            ifupdown_results=[(0, "", "")],
+        )
+        sysfs_files = {
+            self.OPERSTATE_PATH: "down\n",
+        }
+        self._run_action_down(
+            run_env, {"name": self.NAME, "state": "down"}, sysfs_files
+        )
+        self.assertEqual(run_env.ifupdown_results, [])
+        self.assertEqual(run_env.ip_address_show_results, [])
+        for _idx, severity, _msg in run_env.log_entries:
+            self.assertNotIn(severity, (LogLevel.WARN, LogLevel.ERROR))
+
+    def test_ifdown_skipped_when_not_active_without_force_state_change(self):
+        # without force_state_change, the down action is skipped when the
+        # connection no longer seems active, so the failed-ifdown path is
+        # not exercised at all.
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[
+                # the device has no carrier and no addresses
+                (0, "", ""),
+            ],
+            ifupdown_results=[],
+        )
+        sysfs_files = {
+            self.OPERSTATE_PATH: "down\n",
+        }
+        self._run_action_down(
+            run_env, {"name": self.NAME, "state": "down"}, sysfs_files
+        )
+        self.assertEqual(run_env.log_entries[-1][:2], (0, LogLevel.INFO))
+        self.assertIn("skipped because not active", run_env.log_entries[-1][2])
+        self.assertEqual(run_env.ifupdown_results, [])
+
+    def test_forced_ifdown_failure_tolerated_when_connection_is_down(self):
+        # with force_state_change, the down action attempts ifdown even
+        # though the connection no longer seems active (the device lost
+        # its address together with the expired DHCP lease), and the
+        # stale dhclient pid file failure of the forced ifdown is
+        # tolerated.
+        run_env = RunEnvironmentInitscriptsTestDummy(
+            ip_address_show_results=[
+                # the device has no carrier and no addresses
+                (0, "", ""),
+                (0, "", ""),
+            ],
+            ifupdown_results=[(1, "", "")],
+        )
+        sysfs_files = {
+            self.OPERSTATE_PATH: "down\n",
+            self.FLAGS_PATH: "0x1002\n",
+        }
+        self._run_action_down(
+            run_env,
+            {"name": self.NAME, "state": "down", "force_state_change": True},
+            sysfs_files,
+        )
+        self._assert_tolerated(run_env)
 
 
 if __name__ == "__main__":
