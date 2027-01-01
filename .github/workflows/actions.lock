@@ -26,7 +26,7 @@ workflows:
     '.github/workflows/citest.yml': []
     '.github/workflows/codeql.yml':
         - 'actions/checkout@v7.0.1'
-        - 'github/codeql-action@v4.39.5'
+        - 'github/codeql-action@v4.39.7'
         - 'linux-system-roles/.github@main'
     '.github/workflows/codespell.yml':
         - 'actions/checkout@v7.0.1'
@@ -43,7 +43,7 @@ workflows:
     '.github/workflows/python-unit-test.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
-        - 'codecov/codecov-action@v7.1.1'
+        - 'codecov/codecov-action@v7.2.0'
         - 'linux-system-roles/.github@main'
     '.github/workflows/qemu-kvm-integration-tests.yml':
         - 'actions/checkout@v7.0.1'
@@ -91,9 +91,9 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'codecov/codecov-action@v7.1.1':
-        ref: 'v7.1.1'
-        commit: 'sha1-303a32d7a59b442fa8d48b6a1cc6825c09c847a5'
+    'codecov/codecov-action@v7.2.0':
+        ref: 'v7.2.0'
+        commit: 'sha1-84b928902c8a96b3233d9019a0c1384c2a593d32'
         owner_id: 8226205
         repo_id: 200299178
         uses:
@@ -103,9 +103,9 @@ dependencies:
         commit: 'sha1-e3258cca84ce02b0bb36a3d41f2c18f719a0cc1a'
         owner_id: 39140587
         repo_id: 263411323
-    'github/codeql-action@v4.39.5':
-        ref: 'v4.39.5'
-        commit: 'sha1-915412ff23e8b7659517e607487dbeae018f2934'
+    'github/codeql-action@v4.39.7':
+        ref: 'v4.39.7'
+        commit: 'sha1-536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
         owner_id: 9919
         repo_id: 259445878
     'linux-system-roles/.github@main':
